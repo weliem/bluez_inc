@@ -22,6 +22,7 @@
  */
 
 #include "advertisement.h"
+#include "advertisement_internal.h"
 #include "adapter.h"
 #include "logger.h"
 #include "utility.h"
@@ -38,6 +39,7 @@ struct binc_advertisement {
     GHashTable *service_data; // Owned
     GHashTable *scan_response_service_data; // Owned
     guint registration_id;
+    gboolean active;
     guint32 min_interval;
     gboolean min_interval_enabled;
     guint32 max_interval;
@@ -50,6 +52,7 @@ struct binc_advertisement {
     gboolean tx_power_enabled;
     GPtrArray *includes; // owned
     SecondaryChannel secondary_channel;
+    AdvertisementType type;
 };
 
 typedef struct binc_advertisement Advertisement;
@@ -58,6 +61,11 @@ static const char *const secondary_channel_str[] = {
     "1M",
     "2M",
     "Coded"
+};
+
+static const char *const advertisement_type_str[] = {
+    "peripheral",
+    "broadcast"
 };
 
 static void add_manufacturer_data(gpointer key, gpointer value, gpointer userdata) {
@@ -88,7 +96,7 @@ GVariant *advertisement_get_property(GDBusConnection *connection,
     g_assert(advertisement != NULL);
 
     if (g_str_equal(property_name, "Type")) {
-        ret = g_variant_new_string("peripheral");
+        ret = g_variant_new_string(advertisement_type_str[advertisement->type]);
     } else if (g_str_equal(property_name, "LocalName")) {
         ret = advertisement->local_name ? g_variant_new_string(advertisement->local_name) : NULL;
     } else if (g_str_equal(property_name, "ServiceUUIDs")) {
@@ -179,11 +187,20 @@ static void advertisement_method_call(__attribute__((unused)) GDBusConnection *c
                                       __attribute__((unused)) const gchar *sender,
                                       __attribute__((unused)) const gchar *path,
                                       __attribute__((unused)) const gchar *interface,
-                                      __attribute__((unused)) const gchar *method,
+                                      const gchar *method,
                                       __attribute__((unused)) GVariant *params,
-                                      __attribute__((unused)) GDBusMethodInvocation *invocation,
+                                      GDBusMethodInvocation *invocation,
                                       void *userdata) {
-    log_debug(TAG, "advertisement method called");
+    Advertisement *advertisement = (Advertisement *) userdata;
+    if (g_str_equal(method, "Release")) {
+        // BlueZ dropped the advertisement (e.g. the adapter went away): it has to be
+        // registered again before it is broadcast.
+        log_debug(TAG, "advertisement released by BlueZ");
+        advertisement->active = FALSE;
+    } else {
+        log_debug(TAG, "advertisement method '%s' called", method);
+    }
+    g_dbus_method_invocation_return_value(invocation, NULL);
 }
 
 static const GDBusInterfaceVTable advertisement_method_table = {
@@ -195,6 +212,11 @@ void binc_advertisement_register(Advertisement *advertisement, const Adapter *ad
     g_assert(advertisement != NULL);
     g_assert(adapter != NULL);
 
+    if (advertisement->registration_id != 0) {
+        // Still exported (e.g. after BlueZ released it): export it again, so the interface
+        // lists the properties set since then.
+        binc_advertisement_unregister(advertisement, adapter);
+    }
     log_debug(TAG, "binc_advertisement_register_dynamic");
 
     // Use a GString to build the XML dynamically
@@ -308,11 +330,23 @@ void binc_advertisement_unregister(Advertisement *advertisement, const Adapter *
     g_assert(advertisement != NULL);
     g_assert(adapter != NULL);
 
+    if (advertisement->registration_id == 0) return;
     gboolean result = g_dbus_connection_unregister_object(binc_adapter_get_dbus_connection(adapter),
                                                           advertisement->registration_id);
     if (!result) {
         log_debug(TAG, "failed to unregister advertisement");
     }
+    advertisement->registration_id = 0;
+}
+
+gboolean binc_advertisement_is_active(const Advertisement *advertisement) {
+    g_assert(advertisement != NULL);
+    return advertisement->active;
+}
+
+void binc_advertisement_set_active(Advertisement *advertisement, gboolean active) {
+    g_assert(advertisement != NULL);
+    advertisement->active = active;
 }
 
 static void byte_array_free(GByteArray *byteArray) { g_byte_array_free(byteArray, TRUE); }
@@ -335,6 +369,7 @@ Advertisement *binc_advertisement_create(void) {
     advertisement->tx_power = 4;
     advertisement->includes = NULL;
     advertisement->secondary_channel = BINC_SC_1M;
+    advertisement->type = BINC_ADVERTISEMENT_TYPE_PERIPHERAL;
     g_free(random_str);
     return advertisement;
 }
@@ -555,6 +590,19 @@ SecondaryChannel binc_advertisement_get_secondary_channel(Advertisement *adverti
     g_assert(advertisement != NULL);
 
     return advertisement->secondary_channel;
+}
+
+void binc_advertisement_set_type(Advertisement *advertisement, AdvertisementType type) {
+    g_assert(advertisement != NULL);
+    g_assert(type <= BINC_ADVERTISEMENT_TYPE_BROADCAST);
+
+    advertisement->type = type;
+}
+
+AdvertisementType binc_advertisement_get_type(Advertisement *advertisement) {
+    g_assert(advertisement != NULL);
+
+    return advertisement->type;
 }
 
 void binc_advertisement_set_rsi(Advertisement *advertisement) {

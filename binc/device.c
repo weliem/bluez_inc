@@ -43,6 +43,9 @@ static const char *const DEVICE_PROPERTY_ADDRESS_TYPE = "AddressType";
 static const char *const DEVICE_PROPERTY_ALIAS = "Alias";
 static const char *const DEVICE_PROPERTY_NAME = "Name";
 static const char *const DEVICE_PROPERTY_PAIRED = "Paired";
+static const char *const DEVICE_PROPERTY_BONDED = "Bonded";
+
+static void binc_internal_update_bonding_state(Device *device);
 static const char *const DEVICE_PROPERTY_RSSI = "RSSI";
 static const char *const DEVICE_PROPERTY_UUIDS = "UUIDs";
 static const char *const DEVICE_PROPERTY_MANUFACTURER_DATA = "ManufacturerData";
@@ -73,6 +76,8 @@ struct binc_device {
     gboolean services_resolved;
     gboolean service_discovery_started;
     gboolean paired;
+    gboolean bonded;
+    gboolean bonded_known; // BlueZ >= 5.72 reports Bonded; older versions only Paired
     BondingState bondingState;
     const char *path; // Owned
     const char *name; // Owned
@@ -85,6 +90,7 @@ struct binc_device {
     guint mtu;
 
     guint device_prop_changed;
+    GCancellable *cancellable; // Owned. Cancelled on free, so pending D-Bus calls never use a freed device
     ConnectionStateChangedCallback connection_state_callback;
     ServicesResolvedCallback services_resolved_callback;
     BondingStateChangedCallback bonding_state_callback;
@@ -120,6 +126,7 @@ Device *binc_device_create(const char *path, Adapter *adapter) {
     device->txpower = -255;
     device->mtu = 23;
     device->user_data = NULL;
+    device->cancellable = g_cancellable_new();
     return device;
 }
 
@@ -154,6 +161,12 @@ void binc_device_free(Device *device) {
     g_assert(device != NULL);
 
     log_debug(TAG, "freeing %s", device->path);
+
+    // BlueZ can remove a device while calls for it are pending (a temporary device that is
+    // connecting, say). Their callbacks then see G_IO_ERROR_CANCELLED and leave it alone.
+    g_cancellable_cancel(device->cancellable);
+    g_object_unref(device->cancellable);
+    device->cancellable = NULL;
 
     if (device->device_prop_changed != 0) {
         g_dbus_connection_signal_unsubscribe(device->connection, device->device_prop_changed);
@@ -431,7 +444,7 @@ static void binc_internal_extract_descriptor(Device *device, const char *object_
     }
 }
 
-static void binc_internal_collect_gatt_tree_cb(__attribute__((unused)) GObject *source_object,
+static void binc_internal_collect_gatt_tree_cb(GObject *source_object,
                                                GAsyncResult *res,
                                                gpointer user_data) {
 
@@ -439,7 +452,8 @@ static void binc_internal_collect_gatt_tree_cb(__attribute__((unused)) GObject *
     Device *device = (Device *) user_data;
     g_assert(device != NULL);
 
-    GVariant *result = g_dbus_connection_call_finish(device->connection, res, &error);
+    GVariant *result = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return;
 
     if (result == NULL) {
         log_error(TAG, "Unable to get result for GetManagedObjects");
@@ -523,7 +537,7 @@ static void binc_collect_gatt_tree(Device *device) {
                            G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           device->cancellable,
                            (GAsyncReadyCallback) binc_internal_collect_gatt_tree_cb,
                            device);
 }
@@ -586,12 +600,17 @@ static void binc_device_changed(__attribute__((unused)) GDBusConnection *conn,
         } else if (g_str_equal(property_name, DEVICE_PROPERTY_PAIRED)) {
             device->paired = g_variant_get_boolean(property_value);
             log_debug(TAG, "Paired %s", device->paired ? "true" : "false");
-            binc_device_set_bonding_state(device, device->paired ? BINC_BONDED : BINC_BOND_NONE);
+            binc_internal_update_bonding_state(device);
 
             // If gatt-tree has not been built yet, start building it
             if (device->services == NULL && device->services_resolved && !device->service_discovery_started) {
                 binc_collect_gatt_tree(device);
             }
+        } else if (g_str_equal(property_name, DEVICE_PROPERTY_BONDED)) {
+            device->bonded = g_variant_get_boolean(property_value);
+            device->bonded_known = TRUE;
+            log_debug(TAG, "Bonded %s", device->bonded ? "true" : "false");
+            binc_internal_update_bonding_state(device);
         }
     }
 
@@ -602,7 +621,7 @@ static void binc_device_changed(__attribute__((unused)) GDBusConnection *conn,
         g_variant_iter_free(properties_invalidated);
 }
 
-static void binc_internal_device_connect_cb(__attribute__((unused)) GObject *source_object,
+static void binc_internal_device_connect_cb(GObject *source_object,
                                             GAsyncResult *res,
                                             gpointer user_data) {
 
@@ -610,7 +629,8 @@ static void binc_internal_device_connect_cb(__attribute__((unused)) GObject *sou
     Device *device = (Device *) user_data;
     g_assert(device != NULL);
 
-    GVariant *value = g_dbus_connection_call_finish(device->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return;
     if (value != NULL) {
         g_variant_unref(value);
     }
@@ -662,12 +682,12 @@ void binc_device_connect(Device *device) {
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           device->cancellable,
                            (GAsyncReadyCallback) binc_internal_device_connect_cb,
                            device);
 }
 
-static void binc_internal_device_pair_cb(__attribute__((unused)) GObject *source_object,
+static void binc_internal_device_pair_cb(GObject *source_object,
                                          GAsyncResult *res,
                                          gpointer user_data) {
 
@@ -675,7 +695,8 @@ static void binc_internal_device_pair_cb(__attribute__((unused)) GObject *source
     g_assert(device != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(device->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return;
     if (value != NULL) {
         g_variant_unref(value);
     }
@@ -711,12 +732,12 @@ void binc_device_pair(Device *device) {
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           device->cancellable,
                            (GAsyncReadyCallback) binc_internal_device_pair_cb,
                            device);
 }
 
-static void binc_internal_device_disconnect_cb(__attribute__((unused)) GObject *source_object,
+static void binc_internal_device_disconnect_cb(GObject *source_object,
                                                GAsyncResult *res,
                                                gpointer user_data) {
 
@@ -724,7 +745,8 @@ static void binc_internal_device_disconnect_cb(__attribute__((unused)) GObject *
     g_assert(device != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(device->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return;
     if (value != NULL) {
         g_variant_unref(value);
     }
@@ -745,6 +767,9 @@ void binc_device_disconnect(Device *device) {
 
     log_debug(TAG, "Disconnecting '%s' (%s)", device->name, device->address);
 
+    // A link that was already up when we started was never connect()ed here, so nothing
+    // watches its properties yet; without this its DISCONNECTED state is never reported.
+    subscribe_prop_changed(device);
     binc_device_internal_set_conn_state(device, BINC_DISCONNECTING, NULL);
     g_dbus_connection_call(device->connection,
                            BLUEZ_DBUS,
@@ -755,7 +780,7 @@ void binc_device_disconnect(Device *device) {
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           device->cancellable,
                            (GAsyncReadyCallback) binc_internal_device_disconnect_cb,
                            device);
 }
@@ -1023,10 +1048,29 @@ gboolean binc_device_get_paired(const Device *device) {
     return device->paired;
 }
 
+static void binc_internal_update_bonding_state(Device *device) {
+    // Bonded (keys stored) is what "bonded" means; Paired can be true for a pairing without
+    // stored keys. Use Paired only on BlueZ versions that don't report Bonded.
+    const gboolean bonded = device->bonded_known ? device->bonded : device->paired;
+    binc_device_set_bonding_state(device, bonded ? BINC_BONDED : BINC_BOND_NONE);
+}
+
 void binc_device_set_paired(Device *device, gboolean paired) {
     g_assert(device != NULL);
     device->paired = paired;
-    binc_device_set_bonding_state(device, paired ? BINC_BONDED : BINC_BOND_NONE);
+    binc_internal_update_bonding_state(device);
+}
+
+gboolean binc_device_get_bonded(const Device *device) {
+    g_assert(device != NULL);
+    return device->bonded_known ? device->bonded : device->paired;
+}
+
+void binc_device_set_bonded(Device *device, gboolean bonded) {
+    g_assert(device != NULL);
+    device->bonded = bonded;
+    device->bonded_known = TRUE;
+    binc_internal_update_bonding_state(device);
 }
 
 short binc_device_get_rssi(const Device *device) {
@@ -1110,6 +1154,11 @@ GDBusConnection *binc_device_get_dbus_connection(const Device *device) {
     return device->connection;
 }
 
+GCancellable *binc_device_get_cancellable(const Device *device) {
+    g_assert(device != NULL);
+    return device->cancellable;
+}
+
 BondingState binc_device_get_bonding_state(const Device *device) {
     g_assert(device != NULL);
     return device->bondingState;
@@ -1153,6 +1202,19 @@ void binc_internal_device_update_property(Device *device, const char *property_n
         binc_device_set_name(device, g_variant_get_string(property_value, NULL));
     } else if (g_str_equal(property_name, DEVICE_PROPERTY_PAIRED)) {
         binc_device_set_paired(device, g_variant_get_boolean(property_value));
+    } else if (g_str_equal(property_name, DEVICE_PROPERTY_BONDED)) {
+        binc_device_set_bonded(device, g_variant_get_boolean(property_value));
+    } else if (g_str_equal(property_name, DEVICE_PROPERTY_SERVICES_RESOLVED)) {
+        // A device that is already linked when we start (connected by another program, or
+        // left up by an earlier one): load its GATT tree and follow its state, as connect()
+        // would, so callers can see its characteristics and get its disconnect reported.
+        // A device we connect() is followed by binc_device_changed, which loads the tree itself.
+        device->services_resolved = g_variant_get_boolean(property_value);
+        if (device->services_resolved && device->device_prop_changed == 0 &&
+            device->services == NULL && !device->service_discovery_started) {
+            subscribe_prop_changed(device);
+            binc_collect_gatt_tree(device);
+        }
     } else if (g_str_equal(property_name, DEVICE_PROPERTY_RSSI)) {
         binc_device_set_rssi(device, g_variant_get_int16(property_value));
     } else if (g_str_equal(property_name, DEVICE_PROPERTY_TRUSTED)) {
