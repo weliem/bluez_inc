@@ -40,12 +40,17 @@ struct parser_instance {
     int byteOrder;
 };
 
-static const double reserved_float_values[5] = {MDER_POSITIVE_INFINITY, MDER_NaN, MDER_NaN, MDER_NaN,
-                                                MDER_NEGATIVE_INFINITY};
+// What the reserved mantissas mean (with exponent 0), from MDER_POSITIVE_INFINITY on: +INFINITY,
+// NaN, NRes (not at this resolution), reserved, -INFINITY.
+static const double reserved_float_values[5] = {INFINITY, NAN, NAN, NAN, -INFINITY};
+
+// The same values for SFLOAT, whose 12-bit mantissa has them at 0x07FE..0x0802.
+#define SFLOAT_POSITIVE_INFINITY 0x07FE
+#define SFLOAT_NEGATIVE_INFINITY 0x0802
 
 
 #define BINARY32_MASK_SIGN 0x80000000
-#define BINARY32_MASK_EXPO 0x7FE00000
+#define BINARY32_MASK_EXPO 0x7F800000
 #define BINARY32_MASK_SNCD 0x007FFFFF
 #define BINARY32_IMPLIED_BIT 0x800000
 #define BINARY32_SHIFT_EXPO 23
@@ -127,9 +132,9 @@ guint32 parser_get_uint24(Parser *parser) {
     byte3 = parser->bytes->data[parser->offset+2];
     parser->offset = parser->offset + 3;
     if (parser->byteOrder == G_LITTLE_ENDIAN) {
-        return (guint32) ((byte3 << 16) + (byte2 << 8) + byte1);
+        return ((guint32) byte3 << 16) | ((guint32) byte2 << 8) | byte1;
     } else {
-        return (guint32) ((byte1 << 16) + (byte2 << 8) + byte3);
+        return ((guint32) byte1 << 16) | ((guint32) byte2 << 8) | byte3;
     }
 }
 
@@ -144,9 +149,9 @@ guint32 parser_get_uint32(Parser *parser) {
     byte4 = parser->bytes->data[parser->offset + 3];
     parser->offset = parser->offset + 4;
     if (parser->byteOrder == G_LITTLE_ENDIAN) {
-        return (guint32) ((byte4 << 24) + (byte3 << 16) + (byte2 << 8) + byte1);
+        return ((guint32) byte4 << 24) | ((guint32) byte3 << 16) | ((guint32) byte2 << 8) | byte1;
     } else {
-        return (guint32) ((byte1 << 24) + (byte2 << 16) + (byte3 << 8) + byte4);
+        return ((guint32) byte1 << 24) | ((guint32) byte2 << 16) | ((guint32) byte3 << 8) | byte4;
     }
 }
 
@@ -157,10 +162,13 @@ double parser_get_sfloat(Parser *parser) {
     guint16 sfloat = parser_get_uint16(parser);
 
     int mantissa = sfloat & 0xfff;
+    int exponent = sfloat >> 12;
+    if (exponent == 0 && mantissa >= SFLOAT_POSITIVE_INFINITY && mantissa <= SFLOAT_NEGATIVE_INFINITY) {
+        return reserved_float_values[mantissa - SFLOAT_POSITIVE_INFINITY];
+    }
     if (mantissa >= 0x800) {
         mantissa = mantissa - 0x1000;
     }
-    int exponent = sfloat >> 12;
     if (exponent >= 0x8) {
         exponent = exponent - 0x10;
     }
@@ -178,53 +186,42 @@ double parser_get_float(Parser *parser) {
     g_assert(parser != NULL);
     guint32 int_data = parser_get_uint32(parser);
 
-    guint32 mantissa = int_data & 0xFFFFFF;
-    gint8 exponent = (gint8) (int_data >> 24);
-    double output = 0;
+    // A signed 24-bit mantissa and a signed 8-bit exponent: mantissa * 10^exponent.
+    const guint32 raw_mantissa = int_data & 0xFFFFFF;
+    const gint8 exponent = (gint8) (int_data >> 24);
 
-    if (mantissa >= MDER_POSITIVE_INFINITY &&
-        mantissa <= MDER_NEGATIVE_INFINITY) {
-        output = reserved_float_values[mantissa - MDER_POSITIVE_INFINITY];
-    } else {
-        if (mantissa >= 0x800000) {
-            mantissa = -((0xFFFFFF + 1) - mantissa);
-        }
-        output = (mantissa * pow(10.0f, exponent));
+    if (exponent == 0 && raw_mantissa >= MDER_POSITIVE_INFINITY && raw_mantissa <= MDER_NEGATIVE_INFINITY) {
+        return reserved_float_values[raw_mantissa - MDER_POSITIVE_INFINITY];
     }
 
-    return output;
+    gint32 mantissa = (gint32) raw_mantissa;
+    if (mantissa >= 0x800000) {
+        mantissa -= 0x1000000;
+    }
+    return mantissa * pow(10.0, exponent);
 }
 
 double parser_get_754float(Parser *parser) {
     g_assert(parser != NULL);
     guint32 int_data = parser_get_uint32(parser);
 
-    // Break up into 3 parts
-    gboolean sign = (gboolean) (int_data & BINARY32_MASK_SIGN);
-    guint32 biased_expo = (int_data & BINARY32_MASK_EXPO) >> BINARY32_SHIFT_EXPO;
-    int32_t significand = int_data & BINARY32_MASK_SNCD;
+    // Sign, 8-bit biased exponent, 23-bit significand.
+    const gboolean sign = (int_data & BINARY32_MASK_SIGN) != 0;
+    const int biased_expo = (int) ((int_data & BINARY32_MASK_EXPO) >> BINARY32_SHIFT_EXPO);
+    guint32 significand = int_data & BINARY32_MASK_SNCD;
 
-    float result;
+    double result;
     if (biased_expo == 0xFF) {
         result = significand ? NAN : INFINITY;   // For simplicity, NaN payload not copied
-    }   
-    else {
-        guint32 expo;
+    } else if (biased_expo == 0) {
+        // Subnormal: no implied bit, and the exponent of the smallest normal number.
+        result = ldexp((double) significand, -126 - BINARY32_SHIFT_EXPO);
+    } else {
+        significand |= BINARY32_IMPLIED_BIT;
+        result = ldexp((double) significand, biased_expo - 127 - BINARY32_SHIFT_EXPO);
+    }
 
-        if (biased_expo > 0) {
-            significand |= BINARY32_IMPLIED_BIT;
-            expo = biased_expo - 127;
-        }   
-        else {
-            expo = 126;
-        }   
-
-        result = ldexpf((float)significand, (int) (expo - BINARY32_SHIFT_EXPO));
-    }   
-
-    if (sign) result = -result; 
-
-    return result;
+    return sign ? -result : result;
 }
 
 double parser_get_754half(Parser *parser) {
@@ -233,29 +230,22 @@ double parser_get_754half(Parser *parser) {
 
     guint16 value = parser_get_uint16(parser);
 
-    gboolean sign = ((value & 0x8000) != 0);
-	guint16 exponent = (value & 0x7c00) >> 10;
-	guint16 fraction = value & 0x300;
-	
-	float result = 0.0;
+    // Sign, 5-bit biased exponent, 10-bit fraction.
+    const gboolean sign = (value & 0x8000) != 0;
+    const int exponent = (value & 0x7C00) >> 10;
+    const int fraction = value & 0x03FF;
 
-	if (exponent == 0) {
-		if (fraction == 0) {
-			return (0.0);
-		}
-		else {
-			result = (float) (pow(-1, sign) * pow(2, -14) * ((float) fraction / 1024));
-		}
-	}
-	else if (exponent == 0x1f) {
-		if (fraction == 0) return (INFINITY);
-		else return (NAN);
-	}
-	else {
-		result = (float) (pow(-1, sign) * pow(2, exponent - 15) * (1.0 + (float) fraction / 1024));
-	}
-	
-	return (result);
+    double result;
+    if (exponent == 0) {
+        // Zero or subnormal: no implied bit, and the exponent of the smallest normal number.
+        result = ldexp((double) fraction, -14 - 10);
+    } else if (exponent == 0x1F) {
+        result = fraction == 0 ? INFINITY : NAN;
+    } else {
+        result = ldexp((double) (fraction | 0x400), exponent - 15 - 10);
+    }
+
+    return sign ? -result : result;
 }
 
 GString *parser_get_string(Parser *parser) {
